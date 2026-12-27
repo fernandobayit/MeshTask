@@ -239,8 +239,9 @@
         <div class="mtSectionTitle">🎯 Alvos</div>
         <div class="mtTargetMode">
           <div id="mtFilterBox">
-          <input type="text" id="mtFilterInput" oninput="mtPreviewDebounced();" placeholder="ex.: os:linux and g:servers and !t:homolog" />
+          <input type="text" id="mtFilterInput" oninput="mtPreviewDebounced();" placeholder="ex.: new:7d and os:linux and g:servers" />
           <div class="mtFilterHelp">
+            <code>new:7d</code> <b>First agent connection menor que 7 dias</b> (recém-adicionados; <code>new:24h</code> horas) ·
             <code>os:linux</code> sistema (famílias expandem) ·
             <code>g:</code> grupo · <code>t:</code> tag · <code>u:</code> usuário · <code>a:</code> agent tag ·
             <code>desc:</code> descrição · <code>ip:</code> IP · <code>c:online/c:offline/c:agent</code> ·
@@ -621,7 +622,12 @@ function mtSchedOpen() {
     var id = selectedScriptId();
     if (id == null) { mtToast('Selecione um script para agendar.', 'err'); return; }
     var s = getScriptById(id);
-    if (s == null) return;
+    // 1.0.4 (B1): antes retornava em silêncio quando a árvore ainda não tinha
+    // carregado — popup "não abria" sem explicação. Agora avisa o usuário.
+    if (s == null) {
+        mtToast('Árvore de scripts ainda não carregou. Aguarde um instante e tente de novo.', 'err');
+        return;
+    }
     mtSchedIsCommand = false; mtSchedCommand = ''; mtSchedCommandType = 'bash';
     mtSchedOpenFor(id, s);
 }
@@ -645,7 +651,7 @@ function mtSchedOpenFor(scriptId, scriptDoc) {
     QV('mtPreviewBox', false); QV('mtPreviewSummary', false); QV('mtPreviewErr', false);
     Q('mtSchedOverlay').style.display = 'flex';
 }
-function mtSchedClose() { Q('mtSchedOverlay').style.display = 'none'; mtSchedIsCommand = false; }
+function mtSchedClose() { Q('mtSchedOverlay').style.display = 'none'; mtSchedIsCommand = false; if (mtPreviewTimerObj) { clearTimeout(mtPreviewTimerObj); mtPreviewTimerObj = null; } }
 
 function mtRecurSelected(v) {
     QV('mtRowInterval', v != 'once');
@@ -661,7 +667,7 @@ function mtPreviewDebounced() {
     clearTimeout(mtPreviewTimer);
     mtPreviewTimer = setTimeout(function () { mtPreview(); }, 600);
 }
-var mtPreviewReqSeq = 0, mtLastPreviewReq = 0;
+var mtPreviewReqSeq = 0, mtLastPreviewReq = 0, mtPreviewTimerObj = null, mtPreviewPendingReq = 0;
 function mtPreview() {
     var f = Q('mtFilterInput').value.trim();
     QH('mtPreviewErr', ''); QV('mtPreviewErr', false);
@@ -670,6 +676,16 @@ function mtPreview() {
         // U3: reqId para descartar resposta fora de ordem
         mtLastPreviewReq = ++mtPreviewReqSeq;
         parent.meshserver.send({ action: 'plugin', plugin: 'scripttask', pluginaction: 'previewTargets', filter: f, reqId: mtPreviewReqSeq });
+        // 1.0.4 (B1): timeout de 10s — resposta perdida não pode deixar o
+        // preview eternamente vazio sem feedback.
+        mtPreviewPendingReq = mtLastPreviewReq;
+        if (mtPreviewTimerObj) clearTimeout(mtPreviewTimerObj);
+        mtPreviewTimerObj = setTimeout(function () {
+            if (mtPreviewReqSeq != mtPreviewPendingReq) return;
+            if (Q('mtSchedOverlay').style.display == 'none') return;
+            QH('mtPreviewErr', '⚠ Servidor não respondeu o preview em 10 s. Feche e reabra o agendador; se persistir, recarregue a página do MeshCentral.');
+            QV('mtPreviewErr', true); QV('mtPreviewBox', false); QV('mtPreviewSummary', false);
+        }, 10000);
     } catch (ex) { QH('mtPreviewErr', 'Erro ao contatar o servidor: ' + esc(ex)); QV('mtPreviewErr', true); }
 }
 function mtSchedSave() {
@@ -739,6 +755,8 @@ parent.pluginHandler.scripttask.previewTargetsResult = function (message) {
     if (Q('mtSchedOverlay').style.display == 'none') return; // agendador fechado
     // U3: resposta fora de ordem (reqId mais antigo) é descartada
     if (ev.reqId != null && ev.reqId < mtLastPreviewReq) return;
+    // 1.0.4 (B1): resposta chegou — cancela o timeout do preview
+    if (mtPreviewTimerObj) { clearTimeout(mtPreviewTimerObj); mtPreviewTimerObj = null; }
     // U3b: erro ecoado do filtro pode chegar com markup — escapar sempre
     if (ev.error) { QH('mtPreviewErr', '⚠ ' + esc(ev.error)); QV('mtPreviewErr', true); QV('mtPreviewBox', false); QV('mtPreviewSummary', false); return; }
     QV('mtPreviewErr', false);

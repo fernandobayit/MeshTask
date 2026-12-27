@@ -83,7 +83,7 @@ function parseTerm(term) {
     var negate = false;
     if (term.charAt(0) == '!') { negate = true; term = term.substring(1); }
     var prefix = null, value = term;
-    var prefixes = ['user:', 'u:', 'ip:', 'group:', 'g:', 'tag:', 't:', 'atag:', 'a:', 'os:', 'amt:', 'desc:', 'connectivity:', 'c:', 'wsc:'];
+    var prefixes = ['user:', 'u:', 'ip:', 'group:', 'g:', 'tag:', 't:', 'atag:', 'a:', 'os:', 'amt:', 'desc:', 'connectivity:', 'c:', 'wsc:', 'new:'];
     var low = term.toLowerCase();
     for (var p in prefixes) {
         if (low.indexOf(prefixes[p]) == 0) {
@@ -117,6 +117,9 @@ TARGETING.matchNodes = function (nodeDocs, filterExpr, context) {
     var ast = TARGETING.parse(filterExpr);
     if (ast == null) return []; // fail-closed: parse invalido NAO pode atingir a frota inteira
     var ctx = context || {};
+    // N1 (v1.0.3): mesmo instante de referência para todos os nós no dispatch —
+    // evita que um dispositivo 'entre/saia' do filtro new: no meio de um ciclo.
+    if (ctx.nowMs == null) ctx.nowMs = Date.now();
     var result = [];
     for (var i in nodeDocs) {
         if (matchNode(nodeDocs[i], ast, ctx)) result.push(nodeDocs[i]._id);
@@ -208,6 +211,22 @@ function matchLeaf(node, term, ctx) {
             if (lower == 'offline') return (flags & 1) == 0;
             return false;
         }
+        case 'new:': {
+            // Filtro de novidade: dispositivo com 'First agent connection'
+            // (node.firstconnect, epoch ms, mesmo campo exibido em Details → Mesh Agent)
+            // MENOR que N dias/horas — ex.: new:7d = recém-adicionados nos últimos 7 dias.
+            // Sem firstconnect → NUNCA casa (fail-closed: sem data, sem execução).
+            var nowMs = (ctx.nowMs != null) ? ctx.nowMs : Date.now();
+            var m = /^([0-9]+)([dh])$/.exec(lower);
+            if (!m) return false; // formato inválido nunca casa
+            var spanMs = parseInt(m[1], 10) * (m[2] == 'd' ? 86400000 : 3600000);
+            if (spanMs <= 0) return false;
+            if (node.firstconnect == null) return false;
+            var fc = Number(node.firstconnect);
+            if (isNaN(fc) || fc <= 0) return false;
+            // dispositivo precisa ter sido conectado há MENOS que o período (e não no futuro)
+            return (nowMs - fc >= 0) && (nowMs - fc < spanMs);
+        }
         case 'wsc:': {
             var w = node.wsc;
             if (!w) return false;
@@ -239,10 +258,10 @@ TARGETING.validate = function (expr) {
     var ast = TARGETING.parse(expr);
     if (ast == null) return { ok: false, error: 'expressão vazia' };
     // walk leaves checking prefixes known
-    var knownPrefixes = ['user:', 'ip:', 'group:', 'tag:', 'atag:', 'os:', 'amt:', 'desc:', 'connectivity:', 'wsc:'];
+    var knownPrefixes = ['user:', 'ip:', 'group:', 'tag:', 'atag:', 'os:', 'amt:', 'desc:', 'connectivity:', 'wsc:', 'new:'];
     function walk(n) {
         if (n.op) { return n.terms.every(walk); }
-        var known = ['user:', 'ip:', 'group:', 'tag:', 'atag:', 'os:', 'amt:', 'desc:', 'connectivity:', 'wsc:', null];
+        var known = ['user:', 'ip:', 'group:', 'tag:', 'atag:', 'os:', 'amt:', 'desc:', 'connectivity:', 'wsc:', 'new:', null];
         if (known.indexOf(n.prefix) < 0) return false;
         // prefix null mas contém ':' no valor → prefixo desconhecido (ex.: xyz:foo)
         // D10: a checagem vale TAMBÉM com '!' — '!xyz:foo' passava e casava com nada.
@@ -257,7 +276,9 @@ TARGETING.validate = function (expr) {
             return knownPrefixes.indexOf(maybePrefix) >= 0;
         }
         // D9: 'c:'/'connectivity:' direto (com prefixo) também valida o valor
-        if ((n.prefix == 'connectivity:') && (n.value == '' || ['agent', 'cira', 'amt', 'mqtt', 'local', 'online', 'offline'].indexOf(n.value) < 0)) return false;
+        if ((n.prefix == 'connectivity:') && (n.value == '' || ['agent', 'cira', 'amt', 'relay', 'mqtt', 'local', 'online', 'offline'].indexOf(n.value) < 0)) return false;
+        // N1 (v1.0.3): new: exige valor inteiro positivo + unidade (d = dias, h = horas)
+        if (n.prefix == 'new:' && !/^[1-9][0-9]*[dh]$/.test(String(n.value).toLowerCase())) return false;
         return true;
     }
     if (!walk(ast)) return { ok: false, error: 'prefixo desconhecido' };

@@ -281,8 +281,11 @@ module.exports.CreateDB = function (meshserver) {
                 db.all(sql, params, function (e, rows) {
                     if (e) return rej(e);
                     res(rows.map(rowDoc).filter(function (s) {
+                        if (!s || s.startAt == null || !(s.startAt <= nowTime)) return false;
                         if (s.endAt != null && s.endAt <= nowTime) return false;
-                        return (s.nextRun == null) || (s.nextRun <= nowTime + 60);
+                        // nextRun é a última ocorrência consumida. O agendador
+                        // confere o intervalo/dia antes de consultar a frota.
+                        return s.nextRun == null || (s.recur !== 'once' && s.nextRun < nowTime);
                     }));
                 });
             });

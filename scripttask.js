@@ -225,10 +225,18 @@ module.exports.scripttask = function (parent) {
     //        agent connection right before sending (list may be seconds old) and
     //        leave the job pending if the agent dropped.
     obj.MAX_DISPATCH_PER_RUN = 250;
-    obj.queueRun = async function () {
+    // The timer and an immediate run can both see a job before dispatchTime
+    // is persisted. Serialize queue reads and sends within this plugin.
+    var queueTail = Promise.resolve();
+    obj.queueRun = function () {
+        var run = queueTail.then(runQueue);
+        queueTail = run.catch(function (e) { obj.consoleLog('queueRun error: ' + e); });
+        return run;
+    };
+
+    async function runQueue() {
         if (obj.db == null) return; // db not ready yet
         var nowTime = Math.floor(Date.now() / 1000);
-        var onlineAgents = Object.keys(obj.meshServer.webserver.wsagents);
 
         // 1) Timeout stale jobs:
         //    - dispatched >180s ago without completion → agent got the job, never answered;
@@ -239,19 +247,26 @@ module.exports.scripttask = function (parent) {
         try {
             var staleJobs = await obj.db.getStaleJobs(nowTime, obj.JOB_TIMEOUT_SEC, obj.QUEUE_EXPIRY_SEC);
             if (staleJobs && staleJobs.length > 0) {
-                staleJobs.forEach(function (sj) {
+                await Promise.all(staleJobs.map(function (sj) {
                     var msg = (sj.dispatchTime != null)
                         ? 'Timeout: agent did not respond within ' + obj.JOB_TIMEOUT_SEC + ' seconds'
                         : 'Expirado: agente offline — job não despachado após ' + Math.round(obj.QUEUE_EXPIRY_SEC / 86400) + ' dias na fila';
                     obj.consoleLog('timing out stale job ' + sj._id +
                         ' (' + (sj.dispatchTime ? 'dispatched ' + (nowTime - sj.dispatchTime) + 's ago' : 'never dispatched, eligible since ' + Math.max(sj.queueTime || 0, sj.dontQueueUntil || 0)) + ')');
-                    obj.db.update(sj._id, { completeTime: nowTime, errorVal: msg });
-                });
+                    return obj.db.update(sj._id, { completeTime: nowTime, errorVal: msg });
+                }));
             }
         } catch (e) { obj.consoleLog('stale cleanup error: ' + e); }
 
-        // 2) Dispatch pending jobs to online agents (paced)
+        // 2) Resolve due occurrences before reading the queue, so online
+        // agents can receive their job in this same tick.
         try {
+            await obj.makeJobsFromSchedules();
+        } catch (e) { obj.consoleLog('makeJobsFromSchedules error: ' + e); }
+
+        // 3) Dispatch pending jobs to online agents (paced)
+        try {
+            var onlineAgents = Object.keys(obj.meshServer.webserver.wsagents);
             var jobs = await obj.db.getPendingJobs(onlineAgents);
             if (jobs && jobs.length) {
                 jobs.sort(function (a, b) { return (a.queueTime || 0) - (b.queueTime || 0); }); // FIFO by enqueue time
@@ -263,12 +278,8 @@ module.exports.scripttask = function (parent) {
             }
         } catch (e) { obj.consoleLog('pending jobs error: ' + e); }
 
-        // 3) Create jobs from due schedules + occasional history cleanup
-        try {
-            await obj.makeJobsFromSchedules();
-        } catch (e) { obj.consoleLog('makeJobsFromSchedules error: ' + e); }
         obj.cleanHistory();
-    };
+    }
 
     obj.dispatchJob = async function (job) {
         var scripts = await obj.db.get(job.scriptId);
@@ -333,13 +344,50 @@ module.exports.scripttask = function (parent) {
     // =====================================================================
     // SCHEDULES → JOBS
     // =====================================================================
-    // Returns the next run time for a schedule:
+    // Compare local calendar dates without treating DST days as 24 hours.
+    function calendarDay(date) {
+        return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000;
+    }
+
+    function weeklyJobTime(s, nowTime) {
+        if (!Array.isArray(s.daysOfWeek)) return null;
+        var days = s.daysOfWeek.map(Number).filter(function (d) {
+            return Number.isInteger(d) && d >= 0 && d <= 6;
+        });
+        if (!days.length) return null;
+        var start = new Date(s.startAt * 1000);
+        var anchor = new Date((s.nextRun == null ? s.startAt : s.nextRun) * 1000);
+        // The first selected weekday starts the first active week.
+        if (s.nextRun == null && Math.max(...days) < start.getDay()) {
+            anchor.setDate(anchor.getDate() + 7);
+        }
+        var interval = Number(s.interval);
+        if (!Number.isSafeInteger(interval) || interval < 1) interval = 1;
+        var elapsed = calendarDay(new Date(nowTime * 1000)) - calendarDay(anchor) + anchor.getDay();
+        var week = Math.max(0, Math.floor(elapsed / (7 * interval))) * interval;
+        var sunday = anchor.getDate() - anchor.getDay();
+        var due = null, future = null;
+        // At most three active weeks even after a long outage. Rebuild the
+        // original local clock time on each date, including across DST.
+        for (var w = Math.max(0, week - interval); w <= week + interval; w += interval) {
+            days.forEach(function (day) {
+                var time = new Date(anchor.getFullYear(), anchor.getMonth(), sunday + w * 7 + day,
+                    start.getHours(), start.getMinutes(), start.getSeconds()).getTime() / 1000;
+                if (time < s.startAt || (s.nextRun != null && time <= s.nextRun)) return;
+                if (time <= nowTime && (due == null || time > due)) due = time;
+                if (time > nowTime && (future == null || time < future)) future = time;
+            });
+        }
+        return due == null ? future : due;
+    }
+
+    // Returns the latest unconsumed occurrence due, or the next future time:
     //   -1        → schedule finished (once already executed; kept for history)
     //   null      → schedule is done / invalid (removed from db)
     //   number    → unix seconds of the next run
-    obj.determineNextJobTime = function (s) {
+    obj.determineNextJobTime = function (s, nowTime) {
         var nextTime = null;
-        var nowTime = Math.floor(Date.now() / 1000);
+        if (nowTime == null) nowTime = Math.floor(Date.now() / 1000);
 
         if (s.endAt !== null && s.endAt <= nowTime) { return -1; }
 
@@ -360,79 +408,58 @@ module.exports.scripttask = function (parent) {
                     nextTime = null;
                     break;
                 }
-                if (s.nextRun == null) { nextTime = s.startAt; break; }
-                nextTime = s.nextRun + (s.interval * mult);
-                while (nextTime < nowTime) { nextTime = nextTime + (s.interval * mult); }
-                if (s.startAt > nextTime) nextTime = s.startAt;
+                // A tick rarely lands on the exact second. Collapse missed
+                // periods to the latest due one without drifting from the grid.
+                var period = s.interval * mult;
+                var first = s.nextRun == null ? Number(s.startAt) : Math.max(s.startAt, Number(s.nextRun) + period);
+                nextTime = first + Math.max(0, Math.floor((nowTime - first) / period)) * period;
                 break;
             }
-            case 'weekly': {
-                if (s.daysOfWeek == null || s.daysOfWeek.length == 0) { nextTime = null; break; }
-                var tempDate = new Date();
-                var nowDate = new Date(tempDate.getFullYear(), tempDate.getMonth(), tempDate.getDate());
-                s.daysOfWeek = s.daysOfWeek.map(function (el) { return Number(el); });
-                var baseTime = s.startAt;
-                var lastDayOfWeek = Math.max(...s.daysOfWeek);
-                if (s.nextRun != null) {
-                    // S8: nextRun >7 dias no passado (agent offline + job expirado)
-                    // deixava a janela de 8 dias sem nenhum matching → schedule
-                    // deletado silenciosamente; re-ancora a busca no presente.
-                    if (s.nextRun < nowTime - 604800) baseTime = nowTime;
-                    else baseTime = s.nextRun;
-                    if (nowDate.getDay() == lastDayOfWeek) { baseTime = baseTime + ((s.interval > 0 ? s.interval : 1) * 604800) - (lastDayOfWeek * 86400); }
-                } else if (s.startAt < nowTime) {
-                    baseTime = Math.floor(nowDate.getTime() / 1000);
-                }
-                var dm = null;
-                for (var x = 0; x <= 7; x++) {
-                    var checkDate = baseTime + (86400 * x);
-                    var d = new Date(0); d.setUTCSeconds(checkDate);
-                    var dm2 = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-                    if (s.nextRun == null && s.daysOfWeek.indexOf(dm2.getDay()) !== -1 && dm2.getTime() >= nowDate.getTime()) { dm = dm2; break; }
-                    if (s.nextRun != null && s.daysOfWeek.indexOf(dm2.getDay()) !== -1 && dm2.getTime() > nowDate.getTime()) { dm = dm2; break; }
-                }
-                if (dm == null) { nextTime = null; break; }
-                // S9: recompor a HORA LOCAL do startAt no dia alvo (antes era
-                // diff em segundos absolutos → deriva ±1h após transição DST).
-                var sa = new Date(0); sa.setUTCSeconds(s.startAt);
-                nextTime = Math.floor(new Date(dm.getFullYear(), dm.getMonth(), dm.getDate(), sa.getHours(), sa.getMinutes(), sa.getSeconds()).getTime() / 1000);
+            case 'weekly':
+                nextTime = weeklyJobTime(s, nowTime);
                 break;
-            }
             default:
                 nextTime = null;
                 break;
         }
 
-        if (s.endAt != null && (nextTime === null || nextTime > s.endAt) && nextTime !== -1) nextTime = null;
+        if (s.endAt != null && nextTime != null && nextTime >= s.endAt) return -1;
         return nextTime;
     };
 
+    // queueRun, jobComplete and immediate creation must read the cursor
+    // after the previous cycle has persisted it, including empty matches.
+    var scheduleTail = Promise.resolve();
     obj.makeJobsFromSchedules = function (scheduleId) {
+        var run = scheduleTail.then(function () { return makeDueJobs(scheduleId); });
+        scheduleTail = run.catch(function () {}); // caller still receives the rejection
+        return run;
+    };
+
+    function makeDueJobs(scheduleId) {
         return obj.db.getSchedulesDueForJob(scheduleId)
             .then(function (schedules) {
                 if (!schedules || !schedules.length) return Promise.resolve();
-                var direct = [], filtered = [];
+                var nowMs = Date.now(), nowTime = Math.floor(nowMs / 1000);
+                var due = [], tasks = [];
                 schedules.forEach(function (s) {
-                    if (s.filter != null && s.filter !== '') filtered.push(s);
-                    else direct.push(s);
+                    if (s.startAt == null || !(s.startAt <= nowTime)) return;
+                    var time = obj.determineNextJobTime(s, nowTime);
+                    if (time === null) {
+                        tasks.push(obj.db.removeJobSchedule(s._id));
+                    } else if (time !== -1 && time <= nowTime) {
+                        due.push({ schedule: s, time: time });
+                    }
                 });
-                // ONE fleet snapshot per cycle for all filter-based schedules
-                var snapshotP = filtered.length
-                    ? new Promise(function (resolve) { obj.getFleetSnapshot(function (snap) { resolve(snap); }); })
+                // Resolve the fleet only for occurrences due in this cycle.
+                var filtered = due.some(function (item) { return !!item.schedule.filter; });
+                var snapshotP = filtered
+                    ? new Promise(function (resolve) { obj.getFleetSnapshot(resolve); })
                     : Promise.resolve(null);
                 return snapshotP.then(function (snapshot) {
-                    var TARGETING = filtered.length ? require(obj.targetingPath) : null;
-                    var tasks = [];
-                    schedules.forEach(function (s) {
-                        var nextJobTime = obj.determineNextJobTime(s);
-                        if (nextJobTime === null) {
-                            obj.db.removeJobSchedule(s._id);
-                            return;
-                        }
-                        if (nextJobTime === -1) {
-                            // once-schedule already executed (or past endAt) — kept for history
-                            return;
-                        }
+                    var TARGETING = filtered ? require(obj.targetingPath) : null;
+                    due.forEach(function (item) {
+                        var s = item.schedule, nextJobTime = item.time;
                         var targetNodes = null;
                         // 1.0.1: ONLY filter-based schedules resolve targets from the snapshot.
                         // The snapshot is shared per-cycle (any filtered schedule makes it
@@ -441,7 +468,7 @@ module.exports.scripttask = function (parent) {
                         // schedule in prod E2E). Direct schedules must keep targetNodes
                         // null so addScheduleJobs uses s.node.
                         if (snapshot != null && s.filter != null && s.filter !== '') {
-                            var ids = TARGETING.matchNodes(snapshot.nodes, s.filter, { meshes: snapshot.meshes, connectivity: snapshot.connectivity });
+                            var ids = TARGETING.matchNodes(snapshot.nodes, s.filter, { nowMs: nowMs, meshes: snapshot.meshes, connectivity: snapshot.connectivity });
                             if (!ids.length) obj.consoleLog('filter schedule "' + s._id + '" matched 0 devices for filter: ' + s.filter);
                             targetNodes = ids;
                         }
@@ -450,7 +477,7 @@ module.exports.scripttask = function (parent) {
                     return Promise.all(tasks);
                 });
             });
-    };
+    }
 
     obj.createJobsForSchedule = function (s, nextJobTime, targetNodes) {
         // Ad-hoc command schedule: create an ephemeral script at dispatch time.
@@ -474,15 +501,28 @@ module.exports.scripttask = function (parent) {
     obj.addScheduleJobs = function (s, scriptId, scriptName, nextJobTime, targetNodes) {
         return obj.db.getIncompleteJobsForSchedule(s._id)
             .then(function (jobs) {
-                if (jobs && jobs.length > 0) return Promise.resolve(); // previous run still pending
+                // 1.0.4 (B2): gate granular por dispositivo. Antes, QUALQUER job
+                // incompleto (ex.: dispositivo offline aguardando por até 7 dias)
+                // congelava o agendamento inteiro e novos dispositivos nunca
+                // recebiam jobs. Agora cada dispositivo com job pendente mantém
+                // seu job único; os demais continuam recebendo jobs novos.
+                var busy = {};
+                (jobs || []).forEach(function (j) { if (j.node != null) busy[j.node] = true; });
                 var proms = [];
                 if (targetNodes != null) {
-                    if (targetNodes.length == 0) return Promise.resolve();
+                    if (targetNodes.length == 0) {
+                        // 1.0.4 (B3): slot vazio é consumido — nextRun avança e o
+                        // agendamento não é reavaliado a cada minuto; dispositivos
+                        // que conectarem depois entram na próxima ocorrência.
+                        return obj.db.update(s._id, { nextRun: nextJobTime });
+                    }
                     targetNodes.forEach(function (nid) {
+                        if (busy[nid]) return; // job pendente já terá a execução ao reconectar
                         proms.push(obj.db.addJob({ scriptId: scriptId, scriptName: scriptName, node: nid, runBy: s.scheduledBy, dontQueueUntil: nextJobTime, jobSchedule: s._id }));
                     });
                     return Promise.all(proms).then(function () { return obj.db.update(s._id, { nextRun: nextJobTime }); });
                 }
+                if (busy[s.node]) return obj.db.update(s._id, { nextRun: nextJobTime });
                 proms.push(obj.db.addJob({ scriptId: scriptId, scriptName: scriptName, node: s.node, runBy: s.scheduledBy, dontQueueUntil: nextJobTime, jobSchedule: s._id }));
                 return Promise.all(proms).then(function () { return obj.db.update(s._id, { nextRun: nextJobTime }); });
             });
@@ -896,10 +936,10 @@ module.exports.scripttask = function (parent) {
         } else {
             proms.push(obj.db.addJobSchedule(base));
         }
-        Promise.all(proms)
+        return Promise.all(proms)
             .then(function () {
-                obj.makeJobsFromSchedules();
                 obj.updateFrontEnd({ allSchedules: true });
+                if (sj.startAt <= Math.floor(Date.now() / 1000)) return obj.makeJobsFromSchedules();
             })
             .catch(function (e) { obj.consoleLog('Error adding schedules: ' + e); });
     };

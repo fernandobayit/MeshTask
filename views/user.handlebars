@@ -277,7 +277,7 @@ var mtCurrentTab = 'scripts';
 var mtEditDoc = null;
 var mtSchedScriptId = null;
 var mtSchedNodes = [];
-var mtPreviewTimer = null;
+var mtPreviewSession = null, mtPreviewPending = null, mtPreviewReqSeq = 0;
 var mtSchedIsCommand = false;
 var mtSchedCommand = '';
 var mtSchedCommandType = 'bash';
@@ -372,7 +372,9 @@ function mtDevicePicker() {
     return '<select onchange="mtSetDevice(this.value);" style="padding:3px 8px; border:1px solid #AAA; border-radius:3px; font-size:12px; margin-right:8px; max-width:240px;">' + opts + '</select>';
 }
 function mtSetDevice(nodeId) {
-    mtSelectedDeviceId = (nodeId && nodeId != '') ? nodeId : null;
+    var next = (nodeId && nodeId != '') ? nodeId : null;
+    if (next !== mtSelectedDeviceId) mtPreviewReset();
+    mtSelectedDeviceId = next;
     renderToolbar();
     if (mtCurrentTab == 'schedule') parent.meshserver.send({ action: 'plugin', plugin: 'scripttask', pluginaction: 'loadAllSchedules' });
     var ctx = mtGlobalNode();
@@ -647,11 +649,21 @@ function mtSchedOpenFor(scriptId, scriptDoc) {
     Q('mtEndDate').value = '';
     Q('mtEndTime').value = '';
     Q('mtEndNever').checked = true;
+    mtSchedShow();
+}
+function mtSchedShow() {
+    mtPreviewReset();
+    // O servidor ecoa reqId para o usuário. Abas e iframes podem ter o mesmo contador.
+    mtPreviewSession = window.crypto.getRandomValues(new Uint32Array(4)).join('-');
     Q('mtFilterInput').value = '';
-    QV('mtPreviewBox', false); QV('mtPreviewSummary', false); QV('mtPreviewErr', false);
     Q('mtSchedOverlay').style.display = 'flex';
 }
-function mtSchedClose() { Q('mtSchedOverlay').style.display = 'none'; mtSchedIsCommand = false; if (mtPreviewTimerObj) { clearTimeout(mtPreviewTimerObj); mtPreviewTimerObj = null; } }
+function mtSchedClose() {
+    mtPreviewSession = null;
+    mtPreviewReset();
+    Q('mtSchedOverlay').style.display = 'none';
+    mtSchedIsCommand = false;
+}
 
 function mtRecurSelected(v) {
     QV('mtRowInterval', v != 'once');
@@ -663,30 +675,57 @@ function mtRecurSelected(v) {
 function mtEndNeverChanged() {
     if (Q('mtEndNever').checked) { Q('mtEndDate').value = ''; Q('mtEndTime').value = ''; }
 }
-function mtPreviewDebounced() {
-    clearTimeout(mtPreviewTimer);
-    mtPreviewTimer = setTimeout(function () { mtPreview(); }, 600);
+// Uma prévia por popup. O mesmo timer passa do debounce para o prazo de resposta.
+function mtPreviewReset() {
+    var req = mtPreviewPending;
+    mtPreviewPending = null;
+    if (req) {
+        clearTimeout(req.timer);
+        if (req.id) mtPreviewRoutes.delete(req.id);
+    }
+    QH('mtPreviewBody', ''); QH('mtPreviewSummary', ''); QH('mtPreviewErr', '');
+    QV('mtPreviewBox', false); QV('mtPreviewSummary', false); QV('mtPreviewErr', false);
 }
-var mtPreviewReqSeq = 0, mtLastPreviewReq = 0, mtPreviewTimerObj = null, mtPreviewPendingReq = 0;
-function mtPreview() {
-    var f = Q('mtFilterInput').value.trim();
-    QH('mtPreviewErr', ''); QV('mtPreviewErr', false);
-    if (f == '') { QV('mtPreviewBox', false); QV('mtPreviewSummary', false); return; }
-    try {
-        // U3: reqId para descartar resposta fora de ordem
-        mtLastPreviewReq = ++mtPreviewReqSeq;
-        parent.meshserver.send({ action: 'plugin', plugin: 'scripttask', pluginaction: 'previewTargets', filter: f, reqId: mtPreviewReqSeq });
-        // 1.0.4 (B1): timeout de 10s — resposta perdida não pode deixar o
-        // preview eternamente vazio sem feedback.
-        mtPreviewPendingReq = mtLastPreviewReq;
-        if (mtPreviewTimerObj) clearTimeout(mtPreviewTimerObj);
-        mtPreviewTimerObj = setTimeout(function () {
-            if (mtPreviewReqSeq != mtPreviewPendingReq) return;
-            if (Q('mtSchedOverlay').style.display == 'none') return;
-            QH('mtPreviewErr', '⚠ Servidor não respondeu o preview em 10 s. Feche e reabra o agendador; se persistir, recarregue a página do MeshCentral.');
-            QV('mtPreviewErr', true); QV('mtPreviewBox', false); QV('mtPreviewSummary', false);
+function mtPreviewCurrent(req) {
+    if (req !== mtPreviewPending) return false;
+    if (req.session !== mtPreviewSession || Q('mtSchedOverlay').style.display == 'none' ||
+        req.filter !== Q('mtFilterInput').value.trim() || req.device !== (mtGlobalNode() || {})._id) {
+        mtPreviewReset();
+        return false;
+    }
+    return true;
+}
+function mtPreviewDebounced() { mtPreviewStart(600); }
+function mtPreview() { mtPreviewStart(0); }
+function mtPreviewStart(delay) {
+    // Invalidar na edição, antes dos 600 ms, mesmo se o filtro voltar ao valor anterior.
+    mtPreviewReset();
+    var filter = Q('mtFilterInput').value.trim();
+    if (!mtPreviewSession || !filter || Q('mtSchedOverlay').style.display == 'none') return;
+    var req = { session: mtPreviewSession, filter: filter, device: (mtGlobalNode() || {})._id };
+    mtPreviewPending = req;
+    if (delay) req.timer = setTimeout(send, delay);
+    else send();
+
+    function send() {
+        if (!mtPreviewCurrent(req) || req.id) return;
+        req.id = req.session + ':' + (++mtPreviewReqSeq);
+        mtPreviewRoutes.set(req.id, mtPreviewResult);
+        req.timer = setTimeout(function () {
+            if (!mtPreviewCurrent(req)) return;
+            mtPreviewReset();
+            QH('mtPreviewErr', '⚠ Servidor não respondeu o preview em 10 s. Clique em Visualizar alvos para tentar novamente.');
+            QV('mtPreviewErr', true);
         }, 10000);
-    } catch (ex) { QH('mtPreviewErr', 'Erro ao contatar o servidor: ' + esc(ex)); QV('mtPreviewErr', true); }
+        try {
+            parent.meshserver.send({ action: 'plugin', plugin: 'scripttask', pluginaction: 'previewTargets', filter: req.filter, reqId: req.id });
+        } catch (ex) {
+            if (!mtPreviewCurrent(req)) return;
+            mtPreviewReset();
+            QH('mtPreviewErr', 'Erro ao contatar o servidor: ' + esc(ex));
+            QV('mtPreviewErr', true);
+        }
+    }
 }
 function mtSchedSave() {
     var o = {};
@@ -750,18 +789,26 @@ function mtSchedSave() {
 }
 
 // ===== resposta do preview (server dispatch → aqui) =====
-parent.pluginHandler.scripttask.previewTargetsResult = function (message) {
-    var ev = (message.event || message);
-    if (Q('mtSchedOverlay').style.display == 'none') return; // agendador fechado
-    // U3: resposta fora de ordem (reqId mais antigo) é descartada
-    if (ev.reqId != null && ev.reqId < mtLastPreviewReq) return;
-    // 1.0.4 (B1): resposta chegou — cancela o timeout do preview
-    if (mtPreviewTimerObj) { clearTimeout(mtPreviewTimerObj); mtPreviewTimerObj = null; }
+// O iframe global e o da aba de dispositivo compartilham o mesmo callback no pai.
+var mtPlugin = parent.pluginHandler.scripttask;
+var mtPreviewRoutes = mtPlugin.previewRoutes || new Map();
+mtPlugin.previewRoutes = mtPreviewRoutes;
+mtPlugin.previewTargetsResult = function (message) {
+    var ev = message && (message.event || message);
+    var receive = ev && mtPreviewRoutes.get(ev.reqId);
+    if (receive) receive(ev);
+};
+window.addEventListener('pagehide', mtPreviewReset);
+function mtPreviewResult(ev) {
+    var req = mtPreviewPending;
+    if (!req || !req.id || ev.reqId !== req.id || !mtPreviewCurrent(req)) return;
+    // Erros de validação vêm apenas com reqId e error.
+    if (ev.filter != null && ev.filter !== req.filter) return;
+    if (!ev.error && !Array.isArray(ev.targets)) return;
+    mtPreviewReset();
     // U3b: erro ecoado do filtro pode chegar com markup — escapar sempre
-    if (ev.error) { QH('mtPreviewErr', '⚠ ' + esc(ev.error)); QV('mtPreviewErr', true); QV('mtPreviewBox', false); QV('mtPreviewSummary', false); return; }
-    QV('mtPreviewErr', false);
+    if (ev.error) { QH('mtPreviewErr', '⚠ ' + esc(ev.error)); QV('mtPreviewErr', true); return; }
     var body = Q('mtPreviewBody');
-    body.innerHTML = '';
     var nOn = 0;
     ev.targets.forEach(function (tgt) {
         var tr = document.createElement('tr');
@@ -773,7 +820,7 @@ parent.pluginHandler.scripttask.previewTargetsResult = function (message) {
     QV('mtPreviewBox', true);
     QV('mtPreviewSummary', true);
     QH('mtPreviewSummary', '<b>' + esc(ev.describe) + '</b> → ' + ev.targets.length + ' dispositivo(s), ' + nOn + ' online agora');
-};
+}
 
 // ===== histórico =====
 parent.pluginHandler.scripttask.newScriptTree = function(message) {
@@ -1056,9 +1103,7 @@ function mtCmdOpen() {
     Q('mtEndDate').value = '';
     Q('mtEndTime').value = '';
     Q('mtEndNever').checked = true;
-    Q('mtFilterInput').value = '';
-    QV('mtPreviewBox', false); QV('mtPreviewSummary', false); QV('mtPreviewErr', false);
-    Q('mtSchedOverlay').style.display = 'flex';
+    mtSchedShow();
 }
 function mtCmdClose() { mtSchedClose(); }
 // ===== drag&drop / upload =====

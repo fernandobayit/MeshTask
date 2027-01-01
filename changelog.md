@@ -1,5 +1,19 @@
 # Changelog — MeshTask (MeshCentral ScriptTask Runner)
 
+## v1.0.3 (2026-11-21) — targeting por recém-adicionados
+
+### Targeting (targeting.js)
+- N1: novo prefixo `new:<N>d|<N>h` — casa dispositivos com **First agent connection** (node.firstconnect, epoch ms, mesmo campo exibido em Details → Mesh Agent) **MENOR** que N dias/horas. Ex.: `new:7d` executa em recém-adicionados nos últimos 7 dias; `new:24h` idem em horas
+- Sem `firstconnect` o dispositivo NUNCA casa (fail-closed); valor exige inteiro positivo + unidade (d/h); negação/combinação com `and`/`or` suportadas
+- `matchNodes` propaga `nowMs` único por ciclo (dispositivo não entra/sai do filtro no meio do dispatch)
+
+### UI
+- Ajuda do filtro e placeholder documentam `new:7d`
+
+### Testes
+- 12 checks novos no `test_targeting.js` (limite de borda, sem-data, horas, negação, combinação, validação)
+- suíte: 58 targeting + 11 schedule + 20 serveraction + 20 fixes = 109 checks verdes
+
 ## v1.0.2 (2026-10-14) — code review fixes
 
 ### Server core
@@ -78,3 +92,15 @@ suíte: 46 targeting + 11 schedule + 20 serveraction + 17 fixes = 94 checks verd
 
 ### Higiene
 - 11 checkview*.js (~430KB de snapshots de dev) removidos; .gitignore criado
+
+## v1.0.4 (2026-11-25) — correções de agendamento, UI e performance
+
+### Scheduler/scripttask.js
+- B2: gate granular por dispositivo — um job pendente (dispositivo offline aguardando reconexão, até 7 dias) **não congela mais o agendamento inteiro**; os demais dispositivos continuam recebendo jobs e **dispositivos recém-adicionados entram na próxima ocorrência** (era o bug dos agendamentos `new:7d` que ignoravam novos cadastros)
+- B3: ocorrência com 0 dispositivos agora **consome o slot** (nextRun avança) — antes o agendamento era reavaliado todo minuto, inundando o journal
+- B3: log de `matched 0 devices` com throttle de 1 hora por agendamento
+### db2.js
+- P3: retenção do histórico de jobs reduzida de 90 para **30 dias** (tabela com 13k+ registros pesava na UI e nas varreduras)
+### UI (user.handlebars)
+- B1: popup de agendamento não falha mais em silêncio quando a árvore de scripts ainda não carregou — toast orienta o usuário
+- B1: preview de filtro com **timeout de 10 s** e mensagem clara quando o servidor não responde; timer limpo na resposta e ao fechar

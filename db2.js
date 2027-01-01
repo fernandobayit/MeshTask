@@ -426,7 +426,9 @@ module.exports.CreateDB = function (meshserver) {
         };
 
         obj.deleteOldHistory = function () {
-            var oldTime = Math.floor(new Date() / 1000) - (86400 * 90);
+            // 1.0.4 (P3): retenção 30 dias (antes 90) — tabela com 13k+ registros
+            // pesava no histórico da UI e nas varreduras do scheduler.
+            var oldTime = Math.floor(new Date() / 1000) - (86400 * 30);
             return new Promise(function (res, rej) {
                 enqueue(function (next) {
                     db.run("DELETE FROM docs WHERE type = 'job' AND completeTime IS NOT NULL AND completeTime <= $1", {'$1': oldTime }, function (e) { next(); (e ? rej(e) : res()); });

@@ -407,6 +407,16 @@ module.exports.scripttask = function (parent) {
         return nextTime;
     };
 
+    // 1.0.4: log operacional com throttle (uma linha por hora por chave).
+    obj.throttleState = {};
+    obj.throttledLog = function (key, message) {
+        var now = Math.floor(Date.now() / 1000);
+        var last = obj.throttleState[key] || 0;
+        if (now - last < 3600) return;
+        obj.throttleState[key] = now;
+        obj.consoleLog(message);
+    };
+
     obj.makeJobsFromSchedules = function (scheduleId) {
         return obj.db.getSchedulesDueForJob(scheduleId)
             .then(function (schedules) {
@@ -442,7 +452,9 @@ module.exports.scripttask = function (parent) {
                         // null so addScheduleJobs uses s.node.
                         if (snapshot != null && s.filter != null && s.filter !== '') {
                             var ids = TARGETING.matchNodes(snapshot.nodes, s.filter, { meshes: snapshot.meshes, connectivity: snapshot.connectivity });
-                            if (!ids.length) obj.consoleLog('filter schedule "' + s._id + '" matched 0 devices for filter: ' + s.filter);
+                            // 1.0.4 (B3): log com throttle de 1h por schedule — match 0
+                            // de agendamento persistente não pode inundar o journal.
+                            if (!ids.length) obj.throttledLog('match0:' + s._id, 'filter schedule "' + s._id + '" matched 0 devices for filter: ' + s.filter);
                             targetNodes = ids;
                         }
                         tasks.push(obj.createJobsForSchedule(s, nextJobTime, targetNodes));
@@ -474,15 +486,28 @@ module.exports.scripttask = function (parent) {
     obj.addScheduleJobs = function (s, scriptId, scriptName, nextJobTime, targetNodes) {
         return obj.db.getIncompleteJobsForSchedule(s._id)
             .then(function (jobs) {
-                if (jobs && jobs.length > 0) return Promise.resolve(); // previous run still pending
+                // 1.0.4 (B2): gate granular por dispositivo. Antes, QUALQUER job
+                // incompleto (ex.: dispositivo offline aguardando por até 7 dias)
+                // congelava o agendamento inteiro e novos dispositivos nunca
+                // recebiam jobs. Agora cada dispositivo com job pendente mantém
+                // seu job único; os demais continuam recebendo jobs novos.
+                var busy = {};
+                (jobs || []).forEach(function (j) { if (j.node != null) busy[j.node] = true; });
                 var proms = [];
                 if (targetNodes != null) {
-                    if (targetNodes.length == 0) return Promise.resolve();
+                    if (targetNodes.length == 0) {
+                        // 1.0.4 (B3): slot vazio é consumido — nextRun avança e o
+                        // agendamento não é reavaliado a cada minuto; dispositivos
+                        // que conectarem depois entram na próxima ocorrência.
+                        return obj.db.update(s._id, { nextRun: nextJobTime });
+                    }
                     targetNodes.forEach(function (nid) {
+                        if (busy[nid]) return; // job pendente já terá a execução ao reconectar
                         proms.push(obj.db.addJob({ scriptId: scriptId, scriptName: scriptName, node: nid, runBy: s.scheduledBy, dontQueueUntil: nextJobTime, jobSchedule: s._id }));
                     });
                     return Promise.all(proms).then(function () { return obj.db.update(s._id, { nextRun: nextJobTime }); });
                 }
+                if (busy[s.node]) return obj.db.update(s._id, { nextRun: nextJobTime });
                 proms.push(obj.db.addJob({ scriptId: scriptId, scriptName: scriptName, node: s.node, runBy: s.scheduledBy, dontQueueUntil: nextJobTime, jobSchedule: s._id }));
                 return Promise.all(proms).then(function () { return obj.db.update(s._id, { nextRun: nextJobTime }); });
             });

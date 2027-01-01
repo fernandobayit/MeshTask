@@ -2,7 +2,7 @@
 
 > Agendamento e execução de **scripts (bash / bat / ps1)** em endpoints gerenciados pelo MeshCentral — com persistência SQLite, targeting dinâmico por filtros e administração 100% admin-only.
 
-![version](https://img.shields.io/badge/version-1.0.2-blue) ![meshcentral](https://img.shields.io/badge/MeshCentral-%3E%3D1.1.35-green) ![tests](https://img.shields.io/badge/tests-94%20checks-brightgreen)
+![version](https://img.shields.io/badge/version-1.0.3-blue) ![meshcentral](https://img.shields.io/badge/MeshCentral-%3E%3D1.1.35-green) ![tests](https://img.shields.io/badge/tests-109%20checks-brightgreen)
 
 ## Visão geral
 
@@ -30,7 +30,7 @@ URLs do plugin:
 | configUrl | `https://raw.githubusercontent.com/fernandobayit/MeshTask/master/config.json` |
 | changelogUrl | `https://raw.githubusercontent.com/fernandobayit/MeshTask/master/changelog.md` |
 | versionHistoryUrl | `https://api.github.com/repos/fernandobayit/MeshTask/tags` |
-| downloadUrl | `https://github.com/fernandobayit/MeshTask/archive/refs/tags/v1.0.2.zip` |
+| downloadUrl | `https://github.com/fernandobayit/MeshTask/archive/refs/tags/v1.0.3.zip` |
 
 > O fluxo de update do MeshCentral consulta essas URLs **anonimamente** — o repositório deve estar **público**.
 
@@ -43,6 +43,8 @@ O engine de targeting (`targeting.js`) implementa a mesma linguagem de busca do 
 ```
 webserver01             → nome do dispositivo (substring)
 os:linux                → osdesc contém 'linux'
+new:7d                  → First agent connection MENOR que 7 dias (recém-adicionados)
+new:24h                 → idem, em horas (dispositivos conectados há menos de 24h)
 g:servers               → nome do grupo (mesh) 'servers'
 t:prod                  → tag 'prod'
 a:financeiro            → agent tag
